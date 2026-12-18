@@ -1,17 +1,12 @@
 name: KPRO V21 FIXED - Build ISO
 
 on:
-  # Automatically run on every push to every branch.
   push:
     branches:
-      - '**'
-
-  # Also run automatically when a pull request is opened or updated.
+      - "**"
   pull_request:
     branches:
-      - '**'
-
-  # Keep manual execution available in the Actions tab.
+      - "**"
   workflow_dispatch:
 
 permissions:
@@ -19,7 +14,7 @@ permissions:
 
 jobs:
   build:
-    name: Verify, test and build KPRO ISO
+    name: Test and build KPRO ISO
     runs-on: ubuntu-24.04
     timeout-minutes: 360
 
@@ -27,16 +22,22 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Find the fixed KPRO source ZIP
+      - name: Find KPRO source ZIP
         id: source
         shell: bash
         run: |
           set -euo pipefail
-          mapfile -t zips < <(find . -maxdepth 2 -type f \
-            -iname 'KPRO-V21-ULTIMATE-FIXED*.zip' -print | sort)
-
+          mapfile -t zips < <(find . -maxdepth 2 -type f -iname 'KPRO-V21-ULTIMATE-FIXED*.zip' -print | sort)
           if [ "${#zips[@]}" -ne 1 ]; then
             echo "::error::Expected exactly one KPRO-V21-ULTIMATE-FIXED*.zip; found ${#zips[@]}"
             printf '%s\n' "${zips[@]}"
             exit 1
           fi
+          zip_rel="${zips[0]#./}"
+          echo "zip=$zip_rel" >> "$GITHUB_OUTPUT"
+          echo "Using source archive: $zip_rel"
+
+      - name: Verify, test and build in privileged Arch Linux
+        shell: bash
+        env:
+          KPRO_ZIP_REL: ${{ steps.source.outputs.zip }}
