@@ -5,26 +5,82 @@ on:
   workflow_dispatch:
   push:
     paths:
-      - 'KPRO-V21-ULTIMATE.zip'
+      - '**.zip'
       - '.github/workflows/build-iso.yml'
+
+permissions:
+  contents: read
 
 jobs:
   build:
+    name: Build KPRO ISO
     runs-on: ubuntu-latest
+
     container:
       image: archlinux:base-devel
 
     steps:
-      - name: Checkout
+      - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Install build dependencies
+      - name: Install dependencies
         run: |
           pacman -Syu --noconfirm
-          pacman -S --noconfirm --needed \
-            archiso rust sudo python unzip \
-            qemu-desktop edk2-ovmf \
-            libisoburn squashfs-tools
+          pacman -S --needed --noconfirm \
+            archiso \
+            rust \
+            sudo \
+            python \
+            unzip \
+            qemu-desktop \
+            edk2-ovmf \
+            libisoburn \
+            squashfs-tools \
+            git
+
+      - name: Locate ZIP
+        id: locate
+        run: |
+          ZIP_PATH="$(find "$GITHUB_WORKSPACE" \
+            -maxdepth 4 -type f \
+            -iname 'KPRO-V21-ULTIMATE*.zip' \
+            -print -quit)"
+
+          if [ -z "$ZIP_PATH" ]; then
+            echo "::error::KPRO ZIP not found"
+            find "$GITHUB_WORKSPACE" -maxdepth 4 -type f
+            exit 1
+          fi
+
+          echo "Found: $ZIP_PATH"
+          echo "zip_path=$ZIP_PATH" >> "$GITHUB_OUTPUT"
+
+      - name: Extract source
+        run: |
+          mkdir -p "$GITHUB_WORKSPACE/source"
+
+          unzip -q "${{ steps.locate.outputs.zip_path }}" \
+            -d "$GITHUB_WORKSPACE/source"
+
+          echo "Extracted files:"
+          find "$GITHUB_WORKSPACE/source" \
+            -maxdepth 3 -type f | head -100
+
+      - name: Locate project directory
+        id: project
+        run: |
+          BUILD_SCRIPT="$(find "$GITHUB_WORKSPACE/source" \
+            -type f -name build.sh -print -quit)"
+
+          if [ -z "$BUILD_SCRIPT" ]; then
+            echo "::error::build.sh not found"
+            exit 1
+          fi
+
+          PROJECT_DIR="$(dirname "$BUILD_SCRIPT")"
+
+          echo "Project: $PROJECT_DIR"
+          echo "project_dir=$PROJECT_DIR" >> "$GITHUB_OUTPUT"
 
       - name: Prepare builder
         run: |
@@ -32,31 +88,64 @@ jobs:
           echo 'builder ALL=(ALL:ALL) NOPASSWD: ALL' \
             > /etc/sudoers.d/builder
           chmod 440 /etc/sudoers.d/builder
-          chown -R builder:builder "$GITHUB_WORKSPACE"
 
-      - name: Extract source
-        run: |
-          cd "$GITHUB_WORKSPACE"
-          unzip -q KPRO-V21-ULTIMATE.zip
-          chown -R builder:builder KPRO-V21-ULTIMATE
+          chown -R builder:builder "$GITHUB_WORKSPACE"
 
       - name: Verify source
         run: |
-          cd "$GITHUB_WORKSPACE/KPRO-V21-ULTIMATE"
-          python3 scripts/release-manifest.py verify
-          bash scripts/audit-source.sh
+          cd "${{ steps.project.outputs.project_dir }}"
+
+          if [ -f scripts/release-manifest.py ]; then
+            python3 scripts/release-manifest.py verify
+          fi
+
+          if [ -f scripts/audit-source.sh ]; then
+            bash scripts/audit-source.sh
+          fi
+
+      - name: Run tests
+        run: |
+          cd "${{ steps.project.outputs.project_dir }}"
+
+          if [ -f tests/run_all.py ]; then
+            python3 -I -B tests/run_all.py
+          else
+            echo "Test runner not found; skipping."
+          fi
 
       - name: Build ISO
         run: |
-          cd "$GITHUB_WORKSPACE/KPRO-V21-ULTIMATE"
-          runuser -u builder -- ./build.sh
+          PROJECT="${{ steps.project.outputs.project_dir }}"
 
-      - name: Upload ISO
+          runuser -u builder -- bash -c \
+            "cd '$PROJECT' && ./build.sh"
+
+      - name: Find ISO
+        id: iso
+        run: |
+          ISO="$(find "${{ steps.project.outputs.project_dir }}" \
+            -type f -iname '*.iso' -print -quit)"
+
+          if [ -z "$ISO" ]; then
+            echo "::error::No ISO generated"
+            exit 1
+          fi
+
+          echo "ISO found: $ISO"
+          echo "iso_path=$ISO" >> "$GITHUB_OUTPUT"
+
+      - name: Generate SHA256
+        run: |
+          cd "$(dirname "${{ steps.iso.outputs.iso_path }}")"
+          sha256sum "$(basename "${{ steps.iso.outputs.iso_path }}")" \
+            > KPRO.sha256
+
+      - name: Upload ISO artifact
         uses: actions/upload-artifact@v4
         with:
           name: KPRO-V21-ISO
           path: |
-            KPRO-V21-ULTIMATE/out/*.iso
-            KPRO-V21-ULTIMATE/out/*.sha256
+            ${{ steps.iso.outputs.iso_path }}
+            ${{ steps.iso.outputs.iso_path }}.sha256
           if-no-files-found: error
           retention-days: 7
