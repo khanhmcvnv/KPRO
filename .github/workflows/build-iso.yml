@@ -1,167 +1,43 @@
-
-name: KPRO V21 FIXED - Build and Test ISO
+name: KPRO V21 FIXED - Build ISO
 
 on:
   workflow_dispatch:
   push:
     paths:
-      - "*.zip"
-      - ".github/workflows/build-iso.yml"
+      - 'KPRO-V21-ULTIMATE-FIXED*.zip'
+      - '.github/workflows/build-iso.yml'
 
 permissions:
   contents: read
 
 jobs:
   build:
-    name: Verify, Test and Build ISO
-    runs-on: ubuntu-latest
-
-    container:
-      image: archlinux:latest
+    name: Verify, test and build KPRO ISO
+    runs-on: ubuntu-24.04
+    timeout-minutes: 360
 
     steps:
-      - name: Install Arch Linux dependencies
-        run: |
-          pacman -Syu --noconfirm
-          pacman -S --needed --noconfirm \
-            sudo \
-            unzip \
-            zip \
-            python \
-            rust \
-            cargo \
-            archiso \
-            git \
-            base-devel \
-            qemu-system-x86 \
-            edk2-ovmf \
-            libisoburn \
-            squashfs-tools \
-            xorriso
-
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Locate KPRO ZIP
+      - name: Find the fixed KPRO source ZIP
+        id: source
         shell: bash
         run: |
           set -euo pipefail
+          mapfile -t zips < <(find . -maxdepth 2 -type f \
+            -iname 'KPRO-V21-ULTIMATE-FIXED*.zip' -print | sort)
 
-          ZIP_FILE="$(find . -maxdepth 2 -type f \
-            -iname 'KPRO-V21-ULTIMATE-FIXED*.zip' \
-            -print -quit)"
-
-          if [ -z "$ZIP_FILE" ]; then
-            echo "::error::KPRO-V21-ULTIMATE-FIXED ZIP not found"
+          if [ "${#zips[@]}" -ne 1 ]; then
+            echo "::error::Expected exactly one KPRO-V21-ULTIMATE-FIXED*.zip; found ${#zips[@]}"
+            printf '%s\n' "${zips[@]}"
             exit 1
           fi
 
-          echo "ZIP_FILE=$ZIP_FILE" >> "$GITHUB_ENV"
-          echo "Found: $ZIP_FILE"
+          zip_rel="${zips[0]#./}"
+          echo "zip=$zip_rel" >> "$GITHUB_OUTPUT"
+          echo "Using source archive: $zip_rel"
 
-      - name: Verify ZIP integrity
-        run: |
-          set -euo pipefail
-          unzip -t "$ZIP_FILE"
-
-      - name: Extract KPRO source
-        run: |
-          set -euo pipefail
-          unzip -q "$ZIP_FILE" -d source
-
-          test -d source/KPRO-V21-ULTIMATE
-          echo "SOURCE=$GITHUB_WORKSPACE/source/KPRO-V21-ULTIMATE" >> "$GITHUB_ENV"
-
-      - name: Verify release manifest
-        run: |
-          set -euo pipefail
-          cd "$SOURCE"
-
-          python3 scripts/release-manifest.py verify
-          sha256sum -c SHA256SUMS
-
-      - name: Prepare build user
-        run: |
-          set -euo pipefail
-
-          useradd -m -s /bin/bash builder
-
-          echo "builder ALL=(ALL) NOPASSWD: ALL" \
-            > /etc/sudoers.d/kpro-builder
-
-          chmod 440 /etc/sudoers.d/kpro-builder
-          chown -R builder:builder "$SOURCE"
-
-      - name: Run KPRO unit and regression tests
-        run: |
-          set -euo pipefail
-          cd "$SOURCE"
-
-          sudo -u builder python3 -I -B tests/run_all.py \
-            2>&1 | tee "$GITHUB_WORKSPACE/unit-tests.log"
-
-      - name: Verify source and package dependencies
-        run: |
-          set -euo pipefail
-          cd "$SOURCE"
-
-          pacman -Sy --noconfirm
-          sudo -u builder bash scripts/verify-packages.sh
-          sudo -u builder bash scripts/audit-source.sh
-
-      - name: Build KPRO ISO
-        run: |
-          set -euo pipefail
-          cd "$SOURCE"
-
-          sudo -u builder ./build.sh
-
-          test -f out/kpro-21.0-x86_64.iso
-          ls -lh out/
-
-      - name: Verify generated ISO
-        run: |
-          set -euo pipefail
-          cd "$SOURCE"
-
-          ISO="out/kpro-21.0-x86_64.iso"
-
-          python3 -I scripts/verify-iso.py "$ISO"
-          sha256sum "$ISO"
-
-      - name: Test BIOS boot
-        continue-on-error: true
-        run: |
-          set -euo pipefail
-          cd "$SOURCE"
-
-          sudo -u builder python3 scripts/qemu-boot-test.py \
-            out/kpro-21.0-x86_64.iso \
-            --mode bios \
-            --seconds 60 \
-            --out out/boot-test
-
-      - name: Test UEFI boot
-        continue-on-error: true
-        run: |
-          set -euo pipefail
-          cd "$SOURCE"
-
-          sudo -u builder python3 scripts/qemu-boot-test.py \
-            out/kpro-21.0-x86_64.iso \
-            --mode uefi \
-            --seconds 60 \
-            --out out/boot-test
-
-      - name: Upload KPRO ISO and test reports
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: KPRO-V21-FIXED-BUILD
-          path: |
-            source/KPRO-V21-ULTIMATE/out/*.iso
-            source/KPRO-V21-ULTIMATE/out/*.sha256
-            source/KPRO-V21-ULTIMATE/out/boot-test/*.png
-            unit-tests.log
-          if-no-files-found: warn
-          retention-days: 14
+      - name: Build inside a privileged Arch Linux container
+        shell: bash
+        env:
