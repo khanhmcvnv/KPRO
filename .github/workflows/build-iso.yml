@@ -1,151 +1,167 @@
 
-name: Build KPRO OS ISO
+name: KPRO V21 FIXED - Build and Test ISO
 
 on:
   workflow_dispatch:
   push:
     paths:
-      - '**.zip'
-      - '.github/workflows/build-iso.yml'
+      - "*.zip"
+      - ".github/workflows/build-iso.yml"
 
 permissions:
   contents: read
 
 jobs:
   build:
-    name: Build KPRO ISO
+    name: Verify, Test and Build ISO
     runs-on: ubuntu-latest
 
     container:
-      image: archlinux:base-devel
+      image: archlinux:latest
 
     steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
-
-      - name: Install dependencies
+      - name: Install Arch Linux dependencies
         run: |
           pacman -Syu --noconfirm
           pacman -S --needed --noconfirm \
-            archiso \
-            rust \
             sudo \
-            python \
             unzip \
-            qemu-desktop \
+            zip \
+            python \
+            rust \
+            cargo \
+            archiso \
+            git \
+            base-devel \
+            qemu-system-x86 \
             edk2-ovmf \
             libisoburn \
             squashfs-tools \
-            git
+            xorriso
 
-      - name: Locate ZIP
-        id: locate
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Locate KPRO ZIP
+        shell: bash
         run: |
-          ZIP_PATH="$(find "$GITHUB_WORKSPACE" \
-            -maxdepth 4 -type f \
-            -iname 'KPRO-V21-ULTIMATE*.zip' \
+          set -euo pipefail
+
+          ZIP_FILE="$(find . -maxdepth 2 -type f \
+            -iname 'KPRO-V21-ULTIMATE-FIXED*.zip' \
             -print -quit)"
 
-          if [ -z "$ZIP_PATH" ]; then
-            echo "::error::KPRO ZIP not found"
-            find "$GITHUB_WORKSPACE" -maxdepth 4 -type f
+          if [ -z "$ZIP_FILE" ]; then
+            echo "::error::KPRO-V21-ULTIMATE-FIXED ZIP not found"
             exit 1
           fi
 
-          echo "Found: $ZIP_PATH"
-          echo "zip_path=$ZIP_PATH" >> "$GITHUB_OUTPUT"
+          echo "ZIP_FILE=$ZIP_FILE" >> "$GITHUB_ENV"
+          echo "Found: $ZIP_FILE"
 
-      - name: Extract source
+      - name: Verify ZIP integrity
         run: |
-          mkdir -p "$GITHUB_WORKSPACE/source"
+          set -euo pipefail
+          unzip -t "$ZIP_FILE"
 
-          unzip -q "${{ steps.locate.outputs.zip_path }}" \
-            -d "$GITHUB_WORKSPACE/source"
-
-          echo "Extracted files:"
-          find "$GITHUB_WORKSPACE/source" \
-            -maxdepth 3 -type f | head -100
-
-      - name: Locate project directory
-        id: project
+      - name: Extract KPRO source
         run: |
-          BUILD_SCRIPT="$(find "$GITHUB_WORKSPACE/source" \
-            -type f -name build.sh -print -quit)"
+          set -euo pipefail
+          unzip -q "$ZIP_FILE" -d source
 
-          if [ -z "$BUILD_SCRIPT" ]; then
-            echo "::error::build.sh not found"
-            exit 1
-          fi
+          test -d source/KPRO-V21-ULTIMATE
+          echo "SOURCE=$GITHUB_WORKSPACE/source/KPRO-V21-ULTIMATE" >> "$GITHUB_ENV"
 
-          PROJECT_DIR="$(dirname "$BUILD_SCRIPT")"
-
-          echo "Project: $PROJECT_DIR"
-          echo "project_dir=$PROJECT_DIR" >> "$GITHUB_OUTPUT"
-
-      - name: Prepare builder
+      - name: Verify release manifest
         run: |
-          useradd -m builder
-          echo 'builder ALL=(ALL:ALL) NOPASSWD: ALL' \
-            > /etc/sudoers.d/builder
-          chmod 440 /etc/sudoers.d/builder
+          set -euo pipefail
+          cd "$SOURCE"
 
-          chown -R builder:builder "$GITHUB_WORKSPACE"
+          python3 scripts/release-manifest.py verify
+          sha256sum -c SHA256SUMS
 
-      - name: Verify source
+      - name: Prepare build user
         run: |
-          cd "${{ steps.project.outputs.project_dir }}"
+          set -euo pipefail
 
-          if [ -f scripts/release-manifest.py ]; then
-            python3 scripts/release-manifest.py verify
-          fi
+          useradd -m -s /bin/bash builder
 
-          if [ -f scripts/audit-source.sh ]; then
-            bash scripts/audit-source.sh
-          fi
+          echo "builder ALL=(ALL) NOPASSWD: ALL" \
+            > /etc/sudoers.d/kpro-builder
 
-      - name: Run tests
+          chmod 440 /etc/sudoers.d/kpro-builder
+          chown -R builder:builder "$SOURCE"
+
+      - name: Run KPRO unit and regression tests
         run: |
-          cd "${{ steps.project.outputs.project_dir }}"
+          set -euo pipefail
+          cd "$SOURCE"
 
-          if [ -f tests/run_all.py ]; then
-            python3 -I -B tests/run_all.py
-          else
-            echo "Test runner not found; skipping."
-          fi
+          sudo -u builder python3 -I -B tests/run_all.py \
+            2>&1 | tee "$GITHUB_WORKSPACE/unit-tests.log"
 
-      - name: Build ISO
+      - name: Verify source and package dependencies
         run: |
-          PROJECT="${{ steps.project.outputs.project_dir }}"
+          set -euo pipefail
+          cd "$SOURCE"
 
-          runuser -u builder -- bash -c \
-            "cd '$PROJECT' && ./build.sh"
+          pacman -Sy --noconfirm
+          sudo -u builder bash scripts/verify-packages.sh
+          sudo -u builder bash scripts/audit-source.sh
 
-      - name: Find ISO
-        id: iso
+      - name: Build KPRO ISO
         run: |
-          ISO="$(find "${{ steps.project.outputs.project_dir }}" \
-            -type f -iname '*.iso' -print -quit)"
+          set -euo pipefail
+          cd "$SOURCE"
 
-          if [ -z "$ISO" ]; then
-            echo "::error::No ISO generated"
-            exit 1
-          fi
+          sudo -u builder ./build.sh
 
-          echo "ISO found: $ISO"
-          echo "iso_path=$ISO" >> "$GITHUB_OUTPUT"
+          test -f out/kpro-21.0-x86_64.iso
+          ls -lh out/
 
-      - name: Generate SHA256
+      - name: Verify generated ISO
         run: |
-          cd "$(dirname "${{ steps.iso.outputs.iso_path }}")"
-          sha256sum "$(basename "${{ steps.iso.outputs.iso_path }}")" \
-            > KPRO.sha256
+          set -euo pipefail
+          cd "$SOURCE"
 
-      - name: Upload ISO artifact
+          ISO="out/kpro-21.0-x86_64.iso"
+
+          python3 -I scripts/verify-iso.py "$ISO"
+          sha256sum "$ISO"
+
+      - name: Test BIOS boot
+        continue-on-error: true
+        run: |
+          set -euo pipefail
+          cd "$SOURCE"
+
+          sudo -u builder python3 scripts/qemu-boot-test.py \
+            out/kpro-21.0-x86_64.iso \
+            --mode bios \
+            --seconds 60 \
+            --out out/boot-test
+
+      - name: Test UEFI boot
+        continue-on-error: true
+        run: |
+          set -euo pipefail
+          cd "$SOURCE"
+
+          sudo -u builder python3 scripts/qemu-boot-test.py \
+            out/kpro-21.0-x86_64.iso \
+            --mode uefi \
+            --seconds 60 \
+            --out out/boot-test
+
+      - name: Upload KPRO ISO and test reports
+        if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: KPRO-V21-ISO
+          name: KPRO-V21-FIXED-BUILD
           path: |
-            ${{ steps.iso.outputs.iso_path }}
-            ${{ steps.iso.outputs.iso_path }}.sha256
-          if-no-files-found: error
-          retention-days: 7
+            source/KPRO-V21-ULTIMATE/out/*.iso
+            source/KPRO-V21-ULTIMATE/out/*.sha256
+            source/KPRO-V21-ULTIMATE/out/boot-test/*.png
+            unit-tests.log
+          if-no-files-found: warn
+          retention-days: 14
