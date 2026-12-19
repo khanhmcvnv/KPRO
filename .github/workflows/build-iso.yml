@@ -12,6 +12,10 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: kpro-iso-${{ github.ref }}
+  cancel-in-progress: false
+
 jobs:
   build:
     name: Verify, test, build and boot KPRO ISO
@@ -20,24 +24,20 @@ jobs:
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v6.0.3
+        uses: actions/checkout@v6
 
       - name: Check Docker and runner disk space
         shell: bash
         run: |
-          set -euo pipefail
+          set -Eeuo pipefail
           docker info >/dev/null
+          echo "Runner disk space:"
           df -h "$GITHUB_WORKSPACE"
 
       - name: Find the KPRO source ZIP
         id: source
         shell: bash
         run: |
-          set -euo pipefail
-          mapfile -t zips < <(find . -maxdepth 2 -type f -iname 'KPRO-V21-ULTIMATE-FIXED*.zip' -print | sort)
-          if [[ "${#zips[@]}" -ne 1 ]]; then
-            echo "::error::Expected exactly one KPRO-V21-ULTIMATE-FIXED*.zip; found ${#zips[@]}"
-            printf '%s\n' "${zips[@]}"
-            exit 1
-          fi
-          zip_rel="${zips[0]#./}"
+          set -Eeuo pipefail
+          mapfile -t zips < <(find . -maxdepth 2 -type f \
+            -iname 'KPRO-V21-ULTIMATE-FIXED*.zip' -print | sort)
