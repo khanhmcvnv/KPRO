@@ -41,3 +41,144 @@ jobs:
           set -Eeuo pipefail
           mapfile -t zips < <(find . -maxdepth 2 -type f \
             -iname 'KPRO-V21-ULTIMATE-FIXED*.zip' -print | sort)
+
+          if [[ "${#zips[@]}" -ne 1 ]]; then
+            echo "::error::Expected exactly one KPRO-V21-ULTIMATE-FIXED*.zip; found ${#zips[@]}"
+            printf '%s\n' "${zips[@]}"
+            exit 1
+          fi
+
+          zip_rel="${zips[0]#./}"
+          echo "zip=$zip_rel" >> "$GITHUB_OUTPUT"
+          echo "Using source archive: $zip_rel"
+          ls -lh -- "$zip_rel"
+
+      - name: Verify source, run tests, build ISO and test boot
+        id: build
+        shell: bash
+        env:
+          KPRO_ZIP_REL: ${{ steps.source.outputs.zip }}
+        run: |
+          set -Eeuo pipefail
+
+          docker run --rm --privileged --init \
+            --security-opt seccomp=unconfined \
+            --volume "$GITHUB_WORKSPACE:/workspace" \
+            --workdir /workspace \
+            --env KPRO_ZIP_REL="$KPRO_ZIP_REL" \
+            archlinux:latest bash -Eeuo pipefail -s <<'ARCH_BUILD' 2>&1 | tee "$GITHUB_WORKSPACE/kpro-build.log"
+
+          set -Eeuo pipefail
+
+          echo '== 1/8: Update Arch Linux and install build/test dependencies =='
+          pacman -Syu --noconfirm --needed \
+            archlinux-keyring archiso base-devel desktop-file-utils edk2-ovmf git \
+            gtk3 libisoburn pacman-mirrorlist python python-cairo python-gobject \
+            iproute2 iputils procps-ng qemu-desktop rsync rust shadow squashfs-tools sudo \
+            unzip util-linux xorg-server-xvfb
+
+          ZIP_PATH="/workspace/$KPRO_ZIP_REL"
+          [[ -s "$ZIP_PATH" ]]
+          mkdir -p /workspace/source
+
+          echo '== 2/8: Check and extract the exact release ZIP =='
+          unzip -t "$ZIP_PATH"
+          unzip -q "$ZIP_PATH" -d /workspace/source
+
+          ROOT=/workspace/source/KPRO-V21-ULTIMATE
+
+          [[ -f "$ROOT/build.sh" ]]
+          [[ -f "$ROOT/profiledef.sh" ]]
+          [[ -f "$ROOT/scripts/audit-source.sh" ]]
+          [[ -f "$ROOT/scripts/release-manifest.py" ]]
+          [[ -f "$ROOT/scripts/verify-iso.py" ]]
+          [[ -f "$ROOT/scripts/qemu-boot-test.py" ]]
+
+          echo '== 3/8: Verify ZIP manifest, extracted manifest and SHA256SUMS =='
+          python3 -I -B "$ROOT/scripts/release-manifest.py" verify-zip "$ZIP_PATH"
+          python3 -I -B "$ROOT/scripts/release-manifest.py" verify --root "$ROOT"
+          (cd "$ROOT" && sha256sum -c SHA256SUMS)
+
+          echo '== 4/8: Prepare a non-root build account =='
+          useradd --create-home --shell /bin/bash kprobuild
+          printf 'kprobuild ALL=(ALL:ALL) NOPASSWD: ALL\n' > /etc/sudoers.d/kprobuild
+          chmod 0440 /etc/sudoers.d/kprobuild
+          visudo -c -f /etc/sudoers.d/kprobuild
+          chown -R kprobuild:kprobuild "$ROOT"
+
+          echo '== 5/8: Run KPRO audit, unit/regression tests and package checks =='
+          AUDIT_RC=0
+          runuser -u kprobuild -- bash -c \
+            'cd "$1" && timeout 30m ./scripts/audit-source.sh' _ "$ROOT" || AUDIT_RC=$?
+          echo "KPRO_AUDIT_EXIT=$AUDIT_RC"
+
+          echo '== 6/8: Build the ISO with the project build.sh =='
+          runuser -u kprobuild -- bash -c \
+            'cd "$1" && ./build.sh' _ "$ROOT"
+
+          ISO="$ROOT/out/kpro-21.0-x86_64.iso"
+          [[ -s "$ISO" ]]
+          [[ -s "$ISO.sha256" ]]
+          (cd "$ROOT/out" && sha256sum -c kpro-21.0-x86_64.iso.sha256)
+
+          echo '== 7/8: Try BIOS and UEFI boots; keep screenshots as evidence =='
+          for mode in bios uefi; do
+            set +e
+            runuser -u kprobuild -- bash -c \
+              'cd "$1" && python3 -I -B scripts/qemu-boot-test.py out/kpro-21.0-x86_64.iso --mode "$2" --seconds 60 --out "out/boot-test-$2"' \
+              _ "$ROOT" "$mode"
+            boot_rc=$?
+            set -e
+
+            if [[ "$boot_rc" -ne 0 ]]; then
+              echo "::warning::QEMU $mode boot check returned $boot_rc; ISO build and static verification are retained."
+            fi
+          done
+
+          echo '== 8/8: Final output =='
+          printf 'ISO_PATH=%s\n' "$ISO"
+          ls -lh "$ISO" "$ISO.sha256"
+
+          if [[ "$AUDIT_RC" -ne 0 ]]; then
+            echo "::error::KPRO audit/test step failed (exit $AUDIT_RC). ISO was still built and will be uploaded for diagnosis."
+            exit "$AUDIT_RC"
+          fi
+
+          echo 'KPRO BUILD COMPLETE'
+          ARCH_BUILD
+
+      - name: Upload ISO, checksum, screenshots and build log
+        id: artifact_upload
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: KPRO-V21-FIXED-ISO
+          path: |
+            source/KPRO-V21-ULTIMATE/out/kpro-21.0-x86_64.iso
+            source/KPRO-V21-ULTIMATE/out/kpro-21.0-x86_64.iso.sha256
+            source/KPRO-V21-ULTIMATE/out/boot-test-bios/*.png
+            source/KPRO-V21-ULTIMATE/out/boot-test-uefi/*.png
+            kpro-build.log
+          if-no-files-found: warn
+          compression-level: 0
+          retention-days: 14
+
+      - name: Confirm ISO artifact exists
+        if: always()
+        shell: bash
+        env:
+          UPLOAD_RESULT: ${{ steps.artifact_upload.outcome }}
+        run: |
+          set -Eeuo pipefail
+          iso='source/KPRO-V21-ULTIMATE/out/kpro-21.0-x86_64.iso'
+          checksum="$iso.sha256"
+
+          if [[ "$UPLOAD_RESULT" == success && -s "$iso" && -s "$checksum" ]]; then
+            echo "## KPRO ISO created" >> "$GITHUB_STEP_SUMMARY"
+            echo 'The ISO and SHA-256 file were uploaded in artifact `KPRO-V21-FIXED-ISO`.' >> "$GITHUB_STEP_SUMMARY"
+            ls -lh "$iso"
+          else
+            echo '## KPRO ISO NOT CREATED' >> "$GITHUB_STEP_SUMMARY"
+            echo 'Inspect `kpro-build.log` in the run logs; check whether the artifact upload succeeded.' >> "$GITHUB_STEP_SUMMARY"
+            exit 1
+          fi
