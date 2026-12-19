@@ -41,3 +41,74 @@ jobs:
           set -Eeuo pipefail
           mapfile -t zips < <(find . -maxdepth 2 -type f \
             -iname 'KPRO-V21-ULTIMATE-FIXED*.zip' -print | sort)
+          if [[ ${#zips[@]} -ne 1 ]]; then
+            echo "Expected exactly one KPRO-V21-ULTIMATE-FIXED*.zip, found ${#zips[@]}" >&2
+            printf '%s\n' "${zips[@]}" >&2
+            exit 1
+          fi
+          echo "zip=${zips[0]}" >> "$GITHUB_OUTPUT"
+          echo "Found ${zips[0]}"
+
+      - name: Verify source archive
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          zip="${{ steps.source.outputs.zip }}"
+          unzip -tq "$zip"
+          sha256sum "$zip"
+
+      - name: Build and boot-test KPRO ISO in Arch Linux
+        shell: bash
+        env:
+          SOURCE_ZIP: ${{ steps.source.outputs.zip }}
+        run: |
+          set -Eeuo pipefail
+          mkdir -p build-output
+          docker run --rm --privileged \
+            -e SOURCE_ZIP="/workspace/$SOURCE_ZIP" \
+            -v "$GITHUB_WORKSPACE:/workspace" \
+            -w /workspace \
+            archlinux:latest \
+            bash -Eeuo pipefail -c '
+              pacman-key --init
+              pacman-key --populate archlinux
+              pacman -Syu --needed --noconfirm archlinux-keyring
+              pacman -Syu --needed --noconfirm \
+                archiso base-devel rust sudo unzip python qemu-desktop edk2-ovmf \
+                libisoburn squashfs-tools
+
+              rm -rf /tmp/kpro-build
+              mkdir -p /tmp/kpro-build
+              cd /tmp/kpro-build
+              unzip -q "$SOURCE_ZIP"
+              cd KPRO-V21-ULTIMATE
+
+              python3 scripts/release-manifest.py verify
+              bash scripts/audit-source.sh
+              python3 -I -B tests/run_all.py
+              bash scripts/verify-packages.sh
+
+              useradd -m -G wheel builder
+              sed -i "s/^# *%wheel ALL=(ALL:ALL) ALL/%wheel ALL=(ALL:ALL) ALL/" /etc/sudoers
+              chown -R builder:builder /tmp/kpro-build
+              sudo -u builder -H bash -Eeuo pipefail -c "
+                cd /tmp/kpro-build/KPRO-V21-ULTIMATE
+                ./build.sh
+                python3 scripts/qemu-boot-test.py out/kpro-21.0-x86_64.iso --mode bios --seconds 120
+                python3 scripts/qemu-boot-test.py out/kpro-21.0-x86_64.iso --mode uefi --seconds 120
+              "
+
+              cp -a out /workspace/build-output/
+              cp -a boot-test /workspace/build-output/boot-test 2>/dev/null || true
+            '
+
+      - name: Upload ISO and boot evidence
+        uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: KPRO-V21-ISO
+          if-no-files-found: warn
+          path: |
+            build-output/out/*.iso
+            build-output/out/*.iso.sha256
+            build-output/boot-test/*.png
