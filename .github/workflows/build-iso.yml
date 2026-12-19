@@ -89,7 +89,9 @@ jobs:
               bash scripts/verify-packages.sh
 
               useradd -m -G wheel builder
-              sed -i "s/^# *%wheel ALL=(ALL:ALL) ALL/%wheel ALL=(ALL:ALL) ALL/" /etc/sudoers
+              printf "builder ALL=(ALL:ALL) NOPASSWD: ALL\n" > /etc/sudoers.d/99-kpro-builder
+              chmod 0440 /etc/sudoers.d/99-kpro-builder
+              visudo -cf /etc/sudoers
               chown -R builder:builder /tmp/kpro-build
               sudo -u builder -H bash -Eeuo pipefail -c "
                 cd /tmp/kpro-build/KPRO-V21-ULTIMATE
